@@ -3683,6 +3683,7 @@ describe("changing the default account", () => {
         preferences.schema.parse({ autoSwitch: true, balanceNewAgents: true, autoContinue: false, ...options.prefs }),
       );
       for (let n = 0; n < (options.pending ?? 0); n += 1) placed(setup.service, HELLO);
+      setup.service.attach(setup.paseo); // As the first hook does: the pass runs on the client ZeroSub keeps.
       await setup.service.view(setup.paseo, true);
       // The pass runs after the readings land; wait until it's done.
       await vi.waitFor(() => expect((setup.service as unknown as { relieving: Set<string> }).relieving.size).toBe(0));

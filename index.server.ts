@@ -1,4 +1,4 @@
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { AgentChanges } from "./server/agent-changes";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
@@ -49,6 +49,11 @@ export default function contribute(server: PluginServerContext) {
   };
   void settings.read().then(applySettings, (error: unknown) => console.error("[ZeroSub] could not read preferences", describe(error)));
   const stopSettings = settings.subscribe(applySettings);
+
+  // Paseo 0.23 closes an RPC's client when its handler returns, and gives the plugin one of its own for
+  // everything else (the SDK's types here don't list it yet). Older ones don't close any: hooks bring it.
+  const own = (server as { paseo?: PluginHookContext["paseo"] }).paseo;
+  if (own) service.attach(own);
 
   void service.start().catch((error: unknown) => console.error("[ZeroSub] startup failed; trying again in 30 s", describe(error)));
 

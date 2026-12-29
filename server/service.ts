@@ -161,7 +161,17 @@ const CLEANUP_TRIES = 3;
 const RESET_GRACE_MS = 5 * 60_000;
 const AGENT_LIST_MS = 3_000;
 /** Paseo answers an availability read by probing every provider, so the state view reuses one for this long. */
-const OPENCODE_AVAILABLE_MS = 60_000;
+const OPENCODE_AVAILABLE_MS = 10 * 60_000;
+/** Between whole lists, each look also takes in the agents changed last, closed ones included (one unarchived, say). */
+const NEWEST_AGENTS = 50;
+/** Paseo's own order. Named, and with no filter, Paseo 0.23 reads just the page asked for; otherwise every agent it has. */
+const NEWEST_FIRST: Array<{ key: "updated_at"; direction: "desc" }> = [{ key: "updated_at", direction: "desc" }];
+/** Agents looked up by ID at a time. */
+const LOOKUP_BATCH = 20;
+/** The most agents one pruning pass looks up by ID; the rest wait for a later pass. */
+const PRUNE_LOOKUPS = 200;
+/** An agent Paseo has but doesn't list as open (archived, or in a background workspace) isn't looked up again for this long. */
+const PRUNE_RECHECK_MS = 24 * 60 * 60_000;
 /** How long a default change waits for sessions already being routed to record their account. */
 const ROUTING_WAIT_MS = 5_000;
 /** How long the end of a turn waits for Paseo to page the agent's timeline. The SDK itself waits 60 s. */
@@ -662,6 +672,18 @@ export class Service {
   private readonly redeeming = new Set<string>();
   private readonly browserSignIn = canSignInWithBrowser();
   private agentCache: { at: number; agents: Promise<AgentInfo[]> } | null = null;
+  /** Every open agent as last seen: read whole once, then kept up with `lookAgain` and each prune's whole list. */
+  private roster: ReadonlyMap<string, AgentInfo> | null = null;
+  /** The newest look at Paseo's list that's in `roster`; one that started earlier never replaces it. */
+  private rosterLook = 0;
+  private looks = 0;
+  /** The look each agent in `roster` was first seen in. */
+  private readonly enrolledIn = new Map<string, number>();
+  /** Agents archived, with the last look started by then: one that was on its way may still list them. */
+  private readonly archivedIn = new Map<string, number>();
+  private openCodeProbe: Promise<void> | null = null;
+  /** When each agent that isn't listed as open was last found by ID (see `prune`). */
+  private readonly foundAt = new Map<string, number>();
   /** Each agent's permission mode as last seen, for routing that can't take some modes (Bedrock and Claude's Auto mode). */
   private readonly agentModes = new Map<string, string | null>();
   /**
@@ -886,15 +908,21 @@ export class Service {
   /**
    * Forgets records from before this run of sessions that have ended since: an agent that closed
    * while ZeroSub was off sent no `agent.closed`, and opened again while ZeroSub is off it runs on
-   * the CLI login. Once a run, when Paseo lists every agent. One that closed and opened again while
+   * the CLI login. Once a run, when Paseo can say about every one. One that closed and opened again while
    * ZeroSub was off looks like one that stayed open, so its record stays until its session next opens.
    */
   private async forgetEndedSessions(paseo: PaseoApi): Promise<void> {
     if (this.endedForgotten) return;
-    const { agents, complete } = await listAgents(paseo, true);
-    if (!complete) return;
-    const ended = new Set(agents.filter((agent) => agent.archived || agent.status === "closed").map((agent) => agent.id));
     // Every session routing opens this run is recorded afresh, so only older records can be stale.
+    const older = Object.entries((await this.store.read()).sessions).filter(([, session]) => Date.parse(session.openedAt) < this.startedAt);
+    const ended = new Set<string>();
+    for (const [id] of older) {
+      const agent = await lookUpAgent(paseo, id).catch((error: unknown) => {
+        if (saysUnknown(error)) return null;
+        throw error;
+      });
+      if (agent && (agent.archived || agent.status === "closed")) ended.add(id);
+    }
     const stale = ([agentId, session]: [string, LiveSession]) => ended.has(agentId) && Date.parse(session.openedAt) < this.startedAt;
     if (Object.entries((await this.store.read()).sessions).some(stale)) {
       await this.store.update((draft) => {
@@ -909,24 +937,30 @@ export class Service {
     const now = Date.now();
     if (now - this.lastPrune < PRUNE_MS) return;
     this.lastPrune = now;
-    const { agents, complete } = await listAgents(paseo, true);
+    const look = ++this.looks;
+    // Only open agents: with archived ones too, the list is every agent the host has ever had, and
+    // each page of it holds up Paseo's other answers.
+    const { agents, complete } = await listAgents(paseo, false);
     if (!complete) return; // Can't tell "gone" from "not listed".
+    this.correctRoster(look, agents.filter((agent) => !agent.archived));
     const known = new Set(agents.map((agent) => agent.id));
     const state = await this.store.read();
     const old = (at: string) => now - (Date.parse(at) || 0) > PRUNE_MS;
-    // Paseo's list leaves out agents in background workspaces, which still run and open sessions, so
-    // one missing from it is looked up: only one Paseo doesn't know, or one of its hidden helpers, is
-    // gone. One it can't say about now stays for a later pass.
+    const sending = Object.values(state.continuations).flatMap(({ pending }) => (pending?.stage === "sending" ? [pending.agentId] : []));
+    // An agent that isn't listed is archived, gone, or in a background workspace (which still runs and
+    // opens sessions), so one with a record is looked up: only one Paseo doesn't know, or one of its
+    // hidden helpers, is gone. One it can't say about now stays for a later pass.
     const unlisted = new Set(
       [
-        ...Object.entries(state.sessions).map(([id, session]) => [id, session.openedAt] as const),
-        ...Object.entries(state.bindings).map(([id, binding]) => [id, binding.at] as const),
-      ]
-        .filter(([id, at]) => !known.has(id) && old(at))
-        .map(([id]) => id),
+        ...sending,
+        ...Object.entries(state.sessions).filter(([, session]) => old(session.openedAt)).map(([id]) => id),
+        ...Object.entries(state.bindings).filter(([, binding]) => old(binding.at)).map(([id]) => id),
+      ].filter((id) => !known.has(id)),
     );
+    for (const id of this.foundAt.keys()) if (!unlisted.has(id)) this.foundAt.delete(id);
+    const due = [...unlisted].filter((id) => now - (this.foundAt.get(id) ?? -Infinity) >= PRUNE_RECHECK_MS).slice(0, PRUNE_LOOKUPS);
     const gone = new Set<string>();
-    for (const id of unlisted) {
+    for (const id of due) {
       const agent = await paseo.agents
         .ref(id)
         .refresh()
@@ -934,13 +968,14 @@ export class Service {
         // Any other error means no answer yet.
         .catch((error: unknown) => (saysUnknown(error) ? null : undefined));
       if (agent === null || (agent && (agent as { internal?: boolean }).internal)) gone.add(id);
+      else if (agent) this.foundAt.set(id, now);
     }
     const staleSessions = Object.entries(state.sessions).filter(([id, session]) => gone.has(id) && old(session.openedAt));
     const staleBindings = Object.entries(state.bindings).filter(([id, binding]) => gone.has(id) && old(binding.at));
     const active = new Set(agents.filter((agent) => !agent.archived).map((agent) => agent.id));
     // A hand-off that may have sent its prompt stays on record while its tab could come back. A
     // failed creation sent nothing, so it doesn't keep the task's record alive.
-    const unsettled = (pending: ContinuationChain["pending"]) => pending?.stage === "sending" && known.has(pending.agentId);
+    const unsettled = (pending: ContinuationChain["pending"]) => pending?.stage === "sending" && !gone.has(pending.agentId);
     const staleChains = Object.entries(state.continuations).filter(([, chain]) =>
       !unsettled(chain.pending) && Object.keys(chain.members).every((id) => !active.has(id) && !this.switching.has(id)),
     );
@@ -1759,6 +1794,9 @@ export class Service {
   }
 
   async onAgentArchived(agentId: string): Promise<void> {
+    this.archivedIn.set(agentId, this.looks);
+    if (this.roster?.has(agentId)) this.roster = new Map([...this.roster].filter(([id]) => id !== agentId));
+    this.agentCache = null;
     this.deferred.delete(agentId);
     this.alignedAt.delete(agentId);
     this.failedMoves.delete(agentId);
@@ -4559,19 +4597,27 @@ export class Service {
   }
 
   /**
-   * Whether Paseo lists OpenCode as available, read at most once a minute. A failed read keeps the last good
-   * answer and must not break the whole state view. Only the menu entry uses this; the fork checks again itself.
+   * Whether Paseo lists OpenCode as available. Paseo probes every provider to say, so the answer is kept
+   * a while and then read again without holding up the state view. A failed read keeps the last good
+   * answer. Only the menu entry uses this; the fork checks again itself.
    */
   private async openCodeAvailable(paseo: PaseoApi): Promise<boolean> {
     if (this.openCodeCache && Date.now() - this.openCodeCache.at < OPENCODE_AVAILABLE_MS) return this.openCodeCache.available;
+    this.openCodeProbe ??= this.probeOpenCode(this.lasting(paseo)).finally(() => {
+      this.openCodeProbe = null;
+    });
+    if (!this.openCodeCache) await this.openCodeProbe;
+    return this.openCodeCache?.available ?? false;
+  }
+
+  private async probeOpenCode(paseo: PaseoApi): Promise<void> {
     try {
       const result = await paseo.providers.listAvailable();
       if (result.error) throw new Error(result.error);
       const available = Boolean(result.providers?.some((entry) => entry.provider === OPENCODE_PROVIDER && entry.available));
       this.openCodeCache = { at: Date.now(), available };
-      return available;
     } catch {
-      return this.openCodeCache?.available ?? false;
+      // The next view asks again.
     }
   }
 
@@ -4628,18 +4674,83 @@ export class Service {
 
   private cachedAgents(paseo: PaseoApi): Promise<AgentInfo[]> {
     if (this.agentCache && Date.now() - this.agentCache.at < AGENT_LIST_MS) return this.agentCache.agents;
-    const agents = listAgents(paseo, false).then((result) => {
-      for (const agent of result.agents) {
+    const look = ++this.looks;
+    const read = this.roster
+      ? this.lookAgain(paseo, this.roster)
+      : listAgents(paseo, false).then((result) => result.agents);
+    const agents = read.then((result) => {
+      for (const agent of result) {
         this.agentModes.set(agent.id, agent.modeId);
         this.noteModel(agent);
       }
-      return result.agents;
+      return this.enroll(look, result);
     });
     this.agentCache = { at: Date.now(), agents };
     agents.catch(() => {
       this.agentCache = null;
     });
     return agents;
+  }
+
+  /**
+   * Every open agent, without reading the whole list again: a host can keep a thousand of which a few
+   * dozen have a session. The ones changed last are listed, and the others that have or had a session
+   * are looked up by ID. What neither shows (a closed one deleted, say) waits for the next whole list.
+   */
+  private async lookAgain(paseo: PaseoApi, known: ReadonlyMap<string, AgentInfo>): Promise<AgentInfo[]> {
+    const { entries } = await paseo.agents.list({ sort: NEWEST_FIRST, page: { limit: NEWEST_AGENTS } });
+    const newest = entries.map(({ agent }) => toAgentInfo(agent));
+    const listed = new Set(newest.map((agent) => agent.id));
+    const { sessions } = await this.store.read();
+    const others = [...known.values()].filter((agent) => !listed.has(agent.id) && (isLive(agent.status) || sessions[agent.id])).map((agent) => agent.id);
+    const found = new Map<string, AgentInfo | null | undefined>();
+    for (let start = 0; start < others.length; start += LOOKUP_BATCH) {
+      await Promise.all(
+        others.slice(start, start + LOOKUP_BATCH).map(async (id) => {
+          found.set(id, await lookUpAgent(paseo, id).catch((error: unknown) => (saysUnknown(error) ? null : undefined)));
+        }),
+      );
+    }
+    // Onto the roster as it is now: a whole list may have put it right meanwhile.
+    const agents = new Map(this.roster ?? known);
+    for (const agent of newest) agents.set(agent.id, agent);
+    for (const [id, agent] of found) {
+      if (agent === null || agent?.archived) agents.delete(id);
+      else if (agent && agents.has(id)) agents.set(id, agent);
+    }
+    return [...agents.values()];
+  }
+
+  /** Takes in every open agent as the given look found them, less any archived since it started. Returns those. */
+  private enroll(look: number, found: readonly AgentInfo[]): AgentInfo[] {
+    const agents = found.filter((agent) => (this.archivedIn.get(agent.id) ?? 0) < look);
+    if (look > this.rosterLook) {
+      this.rosterLook = look;
+      this.roster = new Map(agents.map((agent) => [agent.id, agent]));
+      for (const id of this.roster.keys()) if (!this.enrolledIn.has(id)) this.enrolledIn.set(id, look);
+    }
+    return agents;
+  }
+
+  /**
+   * Puts right what `lookAgain` can't see, from a whole list. That takes long enough for later looks
+   * to be in `roster` already, so theirs wins: only an agent it knew before is dropped, and one with a
+   * session is left to them.
+   */
+  private correctRoster(look: number, whole: readonly AgentInfo[]): void {
+    if (!this.roster) return;
+    const listed = new Map(whole.map((agent) => [agent.id, agent]));
+    const roster = new Map(this.roster);
+    for (const agent of this.roster.values()) {
+      if (isLive(agent.status)) continue;
+      const now = listed.get(agent.id);
+      if (now && !isLive(now.status)) roster.set(agent.id, now);
+      else if (!now && (this.enrolledIn.get(agent.id) ?? 0) < look) roster.delete(agent.id);
+    }
+    for (const agent of whole) if (!roster.has(agent.id) && (this.archivedIn.get(agent.id) ?? 0) < look) roster.set(agent.id, agent);
+    this.roster = roster;
+    for (const id of this.enrolledIn.keys()) if (!roster.has(id)) this.enrolledIn.delete(id);
+    for (const [id, at] of this.archivedIn) if (at < look - 100) this.archivedIn.delete(id);
   }
 
   private async warnings(paseo: PaseoApi): Promise<string[]> {
@@ -6924,7 +7035,8 @@ async function listAgents(paseo: PaseoApi, includeArchived: boolean, includeBack
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const result = await paseo.agents.list({
-      ...(includeArchived || includeBackground ? { filter } : {}),
+      ...(Object.keys(filter).length > 0 ? { filter } : {}),
+      sort: NEWEST_FIRST,
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     });
     for (const { agent } of result.entries) agents.push(toAgentInfo(agent));

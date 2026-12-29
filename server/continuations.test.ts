@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentTimelineItem, FamilyAdapter } from "./adapter";
 import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY } from "./codex-fast";
 import { CodexContinuations, fitInstructions, readUpdates } from "./continuations";
+import { Reopener } from "./reopen";
 import { Service } from "./service";
 import { StateStore, StoredAccountSchema, salvageState } from "./state";
 import type { FamilyResolver } from "./families";
@@ -124,7 +125,7 @@ async function setup(family: "codex" | "antigravity" = "codex") {
     redeemReset: async () => ({ outcome: "reset", message: "Synthetic reset", left: 0 }),
   } as unknown as FamilyAdapter;
   const service = (antigravity = new AntigravityAdapter()) => {
-    const made = new Service({ codex: adapter, claude: adapter, pi: absentPi(), antigravity }, store, { resolve: async () => ({ [family]: family }) } as unknown as FamilyResolver);
+    const made = new Service({ codex: adapter, claude: adapter, pi: absentPi(), antigravity }, store, { resolve: async () => ({ [family]: family }) } as unknown as FamilyResolver, Object.assign(new Reopener(), { inspect: async () => null }));
     services.push(made);
     return made;
   };

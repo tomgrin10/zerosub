@@ -122,4 +122,21 @@ describe.skipIf(process.platform === "win32")("reading how a reload ended", () =
     const reopener = await failingCli("Failed to reload agent: Agent not found");
     expect(await reopener.reopen("agent-1")).toEqual({ ok: false, error: "Failed to reload agent: Agent not found", timedOut: false });
   });
+
+  it("tells an agent Paseo doesn't have from one the CLI couldn't ask about", async () => {
+    const missing = '{ "error": { "code": "AGENT_NOT_FOUND", "message": "Agent not found: agent-1" } }';
+    expect(await (await failingCli(missing)).inspect("agent-1")).toBeNull();
+    rmSync(root!, { recursive: true, force: true });
+    expect(await (await failingCli('{ "error": { "code": "DAEMON_NOT_RUNNING" } }')).inspect("agent-1")).toBeUndefined();
+  });
+
+  it("reads the agent the CLI prints, and takes anything else it prints for no answer", async () => {
+    const reopener = await failingCli("");
+    const prints = (text: string) => writeFileSync(join(root!, "bin", "paseo"), `#!/bin/sh\necho '${text}'\n`, { mode: 0o755 });
+    prints('{ "Id": "agent-1", "Name": "Fix the build", "Provider": "codex", "Status": "idle", "Archived": false }');
+    expect(await reopener.inspect("agent-1")).toEqual({ id: "agent-1", title: "Fix the build", provider: "codex", status: "idle", archived: false });
+    expect(await reopener.inspect("agent-2")).toBeUndefined();
+    prints("Update available");
+    expect(await reopener.inspect("agent-1")).toBeUndefined();
+  });
 });

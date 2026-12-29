@@ -8,6 +8,7 @@ import type { FamilyAdapter } from "./adapter";
 import type { FamilyResolver } from "./families";
 import { absentPi } from "./fakes.test-support";
 import type { Reopener } from "./reopen";
+import { Reopener } from "./reopen";
 import { Service } from "./service";
 import { StateStore } from "./state";
 import { preferences } from "../shared/preferences";
@@ -140,6 +141,7 @@ async function setUp(version: Version, options: { status?: string; attached?: bo
     { claude, codex: { ...claude, family: "codex", portable: false } as FamilyAdapter, pi: absentPi() },
     store,
     { resolve: async () => ({ claude: "claude" as const, codex: "codex" as const }) } as unknown as FamilyResolver,
+    Object.assign(new Reopener(), { inspect: async () => null }),
   );
   services.push(service);
   host.during.reopen = (agentId) =>

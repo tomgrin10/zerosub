@@ -373,8 +373,15 @@ const CACHE_MS = 30_000;
 /** Reads provider profiles from the daemon config, cached briefly because session opens are hot. */
 export class FamilyResolver {
   private cache: { at: number; value: Record<string, Family>; claudeMains: boolean; homes: number } | null = null;
+  /** The config's `providers` as last read; null until it has been. */
+  private last: { providers: Record<string, unknown> | undefined } | null = null;
 
-  async resolve(paseo: PaseoApi): Promise<Record<string, Family>> {
+  /**
+   * The family of each provider ZeroSub routes. While the config can't be read, that goes by what was
+   * read last, or the built-in providers before that, and is asked again next time. With `sure` it
+   * throws instead: for a caller that would take an agent of a provider it doesn't know for none.
+   */
+  async resolve(paseo: PaseoApi, { sure = false }: { sure?: boolean } = {}): Promise<Record<string, Family>> {
     const fresh = this.cache && this.cache.claudeMains === claudeMains && this.cache.homes === accountHomesVersion;
     if (this.cache && fresh && Date.now() - this.cache.at < CACHE_MS) return this.cache.value;
     let value: Record<string, Family>;
@@ -388,9 +395,11 @@ export class FamilyResolver {
       // Routed though it brings a config folder of its own (see `leftAlone`), the CLI's included, which `mains` leaves out.
       const own = Object.keys(value).filter((id) => value[id] === "claude" && bringsOwnAuth("claude", envOf(id)));
       mainEnvs = Object.fromEntries(own.map((id) => [id, id === "claude" ? envOf(id) : { ...envOf("claude"), ...envOf(id) }]));
+      this.last = { providers };
     } catch (error) {
-      console.warn("[ZeroSub] could not read provider config; using built-in providers only", describe(error));
-      value = Object.fromEntries(BUILT_IN.map((family) => [family, family]));
+      if (sure) throw new Error(`Couldn't read Paseo's provider settings. Try again in a moment. (${describe(error)})`);
+      console.warn(`[ZeroSub] could not read provider config; using ${this.last ? "what was read last" : "built-in providers only"}`, describe(error));
+      return this.last ? familiesFromConfig(this.last.providers, { claudeMains }) : Object.fromEntries(BUILT_IN.map((family) => [family, family]));
     }
     this.cache = { at: Date.now(), value, claudeMains, homes: accountHomesVersion };
     return value;

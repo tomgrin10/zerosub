@@ -2345,7 +2345,15 @@ export class Service {
       if (entry.unattended) {
         // Left by alignment for a turn, during which the account may have come back (a limit lifted):
         // nobody asked for this move, so it only goes ahead off an account the agent can't work on.
-        const info = await lookUpAgent(paseo, agentId).catch(() => null);
+        let info: AgentInfo | null;
+        try {
+          info = await lookUpAgent(paseo, agentId);
+        } catch (error) {
+          // It can't be told whether the move is still due, so it goes on waiting, for alignment.
+          log(`could not check whether ${agentId} still has to move; it waits`, error);
+          this.defer(agentId, row, true);
+          return;
+        }
         if (info && !this.movesUnattended(state, info, family, current, target, Date.now())) return;
       }
       const result = await this.reopenAgent(paseo, agentId, { row, settle: !polled, background: polled, unattended: entry.unattended });
@@ -2440,17 +2448,13 @@ export class Service {
     const adapter = this.adapters[family];
     const now = Date.now();
     // A parked Codex tab stays stopped: its task carries on in another tab. A failed lookup must not
-    // stop the limit from being recorded below.
-    const elsewhere = adapter.portable
-      ? null
-      : await this.continuations.continuesElsewhere(paseo, agentId).catch((error: unknown) => {
-          log(`could not find where ${agentId}'s task continues`, error);
-          return null;
-        });
+    // stop the limit from being recorded below, but it's no "nowhere" either: undefined, once it has
+    // failed twice, and then the tab is left as it is rather than do another tab's work again.
+    const elsewhere = adapter.portable ? null : await this.whereItContinues(paseo, agentId);
     if (problem.kind === "limit" && problem.hit.kind === "window" && !problem.hit.scope && this.recentlyRedeemed(account.id)) {
       // This turn hit the limit just before a reset refilled it (another agent's failover or the
       // user spent one moments ago). The account has room again: carry on instead of switching.
-      if (elsewhere) {
+      if (elsewhere !== null) {
         await this.noteElsewhere(paseo, agentId, account, "limit", null, elsewhere, "resume");
         return;
       }
@@ -2519,7 +2523,7 @@ export class Service {
       });
       return;
     }
-    if (elsewhere) {
+    if (elsewhere !== null) {
       await this.noteElsewhere(paseo, agentId, account, problem.kind, resetsAt, elsewhere, "switch");
       return;
     }
@@ -2802,19 +2806,34 @@ export class Service {
     return true;
   }
 
-  /** Says why ZeroSub left a parked Codex tab alone, instead of silently doing nothing. */
+  /** Where an agent's task continues, null when that's here, or undefined when Paseo couldn't say, asked twice. */
+  private async whereItContinues(paseo: PaseoApi, agentId: string): Promise<Continuation | null | undefined> {
+    for (let tries = 1; ; tries += 1) {
+      try {
+        return await this.continuations.continuesElsewhere(paseo, agentId);
+      } catch (error) {
+        log(`could not find where ${agentId}'s task continues`, error);
+        if (tries === 2) return undefined;
+      }
+    }
+  }
+
+  /**
+   * Says why ZeroSub left a parked Codex tab alone, instead of silently doing nothing. `elsewhere`:
+   * where its task continues, or undefined when that couldn't be told (see `whereItContinues`).
+   */
   private async noteElsewhere(
     paseo: PaseoApi,
     agentId: string,
     account: StoredAccount,
     reason: "limit" | "signed_out",
     resetsAt: string | null,
-    elsewhere: Continuation,
+    elsewhere: Continuation | undefined,
     skipped: "switch" | "resume",
   ): Promise<void> {
-    console.log(`[ZeroSub] not ${skipped === "switch" ? "switching" : "resuming"} ${agentId} automatically: its task continues in ${elsewhere.agentId}`);
+    console.log(`[ZeroSub] not ${skipped === "switch" ? "switching" : "resuming"} ${agentId} automatically: ${elsewhere ? `its task continues in ${elsewhere.agentId}` : "it couldn't tell where its task continues"}`);
     const now = Date.now();
-    if (!this.noticeDue(`${agentId}:elsewhere`, now)) return;
+    if (!this.noticeDue(`${agentId}:${elsewhere ? "elsewhere" : "unknown"}`, now)) return;
     await this.appendRow(paseo, agentId, {
       family: account.family,
       from: account.label,
@@ -2826,7 +2845,9 @@ export class Service {
       toFamily: null,
       toProvider: null,
       outcome: "stayed",
-      detail: `This task continues in “${elsewhere.title}”, so ZeroSub didn't ${skipped} this tab automatically. Carry on there, or pick an account from the account button to continue from here.`,
+      detail: elsewhere
+        ? `This task continues in “${elsewhere.title}”, so ZeroSub didn't ${skipped} this tab automatically. Carry on there, or pick an account from the account button to continue from here.`
+        : `ZeroSub couldn't tell whether this task already continues in another tab, so it didn't ${skipped} this one automatically. If it doesn't, send a message here, or pick an account from the account button.`,
       at: new Date(now).toISOString(),
     });
   }
@@ -5462,7 +5483,7 @@ export class Service {
    * default changes. Agents that haven't opened a session since ZeroSub was installed have no pin yet.
    */
   private async pinThreads(paseo: PaseoApi, family: Family): Promise<void> {
-    const families = await this.families.resolve(paseo);
+    const families = await this.families.resolve(paseo, { sure: true });
     const { agents } = await listAgents(paseo, true);
     const state = await this.store.read();
     const current = defaultAccount(state, family);
@@ -5497,7 +5518,7 @@ export class Service {
   ): Promise<{ kept: number; moving: string[] }> {
     // A session being routed may have gone by the old default: let it record where it opens first.
     if (this.routing.size > 0) await withTimeout(Promise.allSettled(this.routing.keys()), ROUTING_WAIT_MS);
-    const families = await this.families.resolve(paseo);
+    const families = await this.families.resolve(paseo, { sure: true });
     const open = (await listAgents(paseo, false)).agents.filter(
       (agent) => families[agent.provider] === family && !agent.archived && isLive(agent.status),
     );
@@ -5950,7 +5971,8 @@ export class Service {
    */
   private async heldOn(paseo: PaseoApi, state: StoredState, account: StoredAccount, listed?: readonly AgentInfo[]): Promise<AgentInfo[]> {
     if (this.adapters[account.family].portable) return [];
-    const families = await this.families.resolve(paseo);
+    // An agent of a provider that couldn't be read would look like nobody's, and its account free to go.
+    const families = await this.families.resolve(paseo, { sure: true });
     const agents = listed ?? (await listAgents(paseo, false)).agents;
     return agents.filter(
       (agent) =>

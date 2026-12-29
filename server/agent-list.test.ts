@@ -228,9 +228,10 @@ describe("pruning", () => {
     for (const sofar of [200, 400, 521, 521]) {
       await t.ids();
       await vi.waitFor(() => expect(asked()).toBe(sofar), { timeout: 4_000 });
+      // The pass that finds it gone has to have written that before the next one starts.
+      if (sofar === 521) await vi.waitFor(async () => expect(await pinned(t)).not.toContain("deleted"), { timeout: 4_000 });
       clock += 11 * 60_000;
     }
-    await vi.waitFor(async () => expect(await pinned(t)).not.toContain("deleted"));
     expect(t.lists.some((query) => query.filter)).toBe(false);
     expect(await pinned(t)).toHaveLength(525);
     // Each was looked up once: one Paseo still has isn't asked about again for a day.

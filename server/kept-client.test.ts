@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FamilyAdapter } from "./adapter";
 import type { FamilyResolver } from "./families";
 import { absentPi } from "./fakes.test-support";
-import type { Reopener } from "./reopen";
 import { Reopener } from "./reopen";
 import { Service } from "./service";
 import { StateStore } from "./state";

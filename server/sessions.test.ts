@@ -439,7 +439,7 @@ describe("closed agents", () => {
       expect(sessions.deleted?.accountId).toBe(HELLO);
       // A host can have tens of thousands of archived agents: only the ones with a record are looked up.
       expect(asked.archivedLists).toBe(0);
-      expect(asked.lookups).toEqual(["archived", "deleted"]);
+      expect(asked.lookups).toEqual(["closed", "archived", "open", "deleted"]);
     } finally {
       await service.stop();
       await Promise.all(ticks);

@@ -3017,7 +3017,7 @@ describe("forking to the other provider", () => {
       expect((await service.view(paseo)).openCodeAvailable).toBe(present);
     });
 
-    it("reads availability once a minute and keeps the last good answer through a failed read", async () => {
+    it("reads availability once in ten minutes, without a view waiting for it, and keeps the last good answer through a failed read", async () => {
       const { service, paseo } = await setUpFork("default");
       const answers: Array<() => Promise<unknown>> = [
         async () => ({ providers: [{ provider: "opencode", available: true }] }),
@@ -3034,13 +3034,16 @@ describe("forking to the other provider", () => {
       try {
         vi.setSystemTime(start);
         expect((await service.view(paseo)).openCodeAvailable).toBe(true);
-        vi.setSystemTime(start + 59_000);
+        vi.setSystemTime(start + 9 * 60_000);
         expect((await service.view(paseo)).openCodeAvailable).toBe(true);
         expect(listAvailable).toHaveBeenCalledTimes(1);
-        // Past a minute it reads again; a thrown read or an error answer keeps the last good value.
-        vi.setSystemTime(start + 61_000);
-        expect((await service.view(paseo)).openCodeAvailable).toBe(true);
-        expect((await service.view(paseo)).openCodeAvailable).toBe(true);
+        // Past ten minutes each view reads it again for the next one; a thrown read or an error answer keeps the last good value.
+        vi.setSystemTime(start + 11 * 60_000);
+        for (const calls of [2, 3, 4]) {
+          expect((await service.view(paseo)).openCodeAvailable).toBe(true);
+          expect(listAvailable).toHaveBeenCalledTimes(calls);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
         expect((await service.view(paseo)).openCodeAvailable).toBe(false);
         expect(listAvailable).toHaveBeenCalledTimes(4);
       } finally {

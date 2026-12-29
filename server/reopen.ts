@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { access, constants } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -7,6 +7,15 @@ import { paseoHome } from "./paths";
 /** The part of the plugin's Paseo connection a reopen needs. */
 export interface ReopenHost {
   agents: { ref(agentId: string): unknown };
+}
+
+/** What Paseo's command-line tool says of an agent. */
+export interface InspectedAgent {
+  id: string;
+  provider: string;
+  status: string;
+  archived: boolean;
+  title: string | null;
 }
 
 /**
@@ -63,26 +72,47 @@ export class Reopener {
     }
     const cli = await this.locate();
     if (!cli) return { ok: false, error: "The paseo command-line tool was not found on the daemon machine.", timedOut: false };
-    const args = ["agent", "reload", agentId, "--json", "--home", paseoHome()];
-    // Node refuses to execFile a .cmd/.bat without a shell (spawn EINVAL), so run it through cmd.exe.
-    const viaCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
-    const file = viaCmd ? (process.env.ComSpec ?? "cmd.exe") : cli;
-    const argv = viaCmd ? ["/d", "/s", "/c", `"${[cli, ...args].map((part) => `"${part}"`).join(" ")}"`] : args;
-    return new Promise((resolve) => {
-      execFile(
-        file,
-        argv,
-        { timeout: 90_000, maxBuffer: 1024 * 1024, env: process.env, windowsVerbatimArguments: viaCmd },
-        (error, _stdout, stderr) => {
-          if (!error) return resolve({ ok: true });
-          const detail = `${stderr || error.message}`.trim().split("\n").slice(-3).join(" ");
-          // The CLI gives up on the daemon's answer by itself after a minute, which says as little.
-          const timedOut = error.killed === true || STOPPED_WAITING.test(`${stderr}\n${error.message}`);
-          resolve({ ok: false, error: explainFailure(detail), timedOut });
-        },
-      );
-    });
+    const { error, stderr } = await runCli(cli, ["agent", "reload", agentId, "--json", "--home", paseoHome()], 90_000);
+    if (!error) return { ok: true };
+    const detail = `${stderr || error.message}`.trim().split("\n").slice(-3).join(" ");
+    // The CLI gives up on the daemon's answer by itself after a minute, which says as little.
+    const timedOut = error.killed === true || STOPPED_WAITING.test(`${stderr}\n${error.message}`);
+    return { ok: false, error: explainFailure(detail), timedOut };
   }
+
+  /**
+   * The agent as Paseo's command-line tool sees it; null once Paseo says it has no such agent, and
+   * undefined when there's no answer. The tool also sees agents in workspaces without a project,
+   * which Paseo hides from plugins (0.22+). It only reads: a closed agent stays closed.
+   */
+  async inspect(agentId: string): Promise<InspectedAgent | null | undefined> {
+    const cli = await this.locate();
+    if (!cli) return undefined;
+    const { error, stdout, stderr } = await runCli(cli, ["inspect", agentId, "--json", "--home", paseoHome()], 30_000);
+    if (error) return /"code":\s*"AGENT_NOT_FOUND"/.test(stderr) ? null : undefined;
+    try {
+      const { Id, Provider, Status, Archived, Name } = JSON.parse(stdout) as Record<string, unknown>;
+      if (Id !== agentId || typeof Provider !== "string" || typeof Status !== "string" || typeof Archived !== "boolean") return undefined;
+      return { id: agentId, provider: Provider, status: Status, archived: Archived, title: typeof Name === "string" && Name ? Name : null };
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function runCli(cli: string, args: string[], timeout: number): Promise<{ error: ExecFileException | null; stdout: string; stderr: string }> {
+  // Node refuses to execFile a .cmd/.bat without a shell (spawn EINVAL), so run it through cmd.exe.
+  const viaCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
+  const file = viaCmd ? (process.env.ComSpec ?? "cmd.exe") : cli;
+  const argv = viaCmd ? ["/d", "/s", "/c", `"${[cli, ...args].map((part) => `"${part}"`).join(" ")}"`] : args;
+  return new Promise((resolve) => {
+    execFile(
+      file,
+      argv,
+      { timeout, maxBuffer: 1024 * 1024, env: process.env, windowsVerbatimArguments: viaCmd },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }),
+    );
+  });
 }
 
 /**

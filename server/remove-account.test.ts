@@ -111,7 +111,7 @@ async function setUp(
     store,
     { resolve: async () => ({ codex: "codex" as const }) } as unknown as FamilyResolver,
     // Nothing here reloads: an agent left on a removed account moves when its session next opens.
-    { locate: async () => null, reopen: async () => ({ ok: false, error: "no reloads in this test", timedOut: false }) } as unknown as Reopener,
+    { locate: async () => null, inspect: async () => null, reopen: async () => ({ ok: false, error: "no reloads in this test", timedOut: false }) } as unknown as Reopener,
   );
   services.push(service);
   /** What removing the work account (first archiving `archive`) is refused with; null when it's removed. */

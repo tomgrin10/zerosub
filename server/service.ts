@@ -107,7 +107,7 @@ import { antigravityConversationId, copyAntigravityConversation } from "./antigr
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
-import { Reopener, hostCanReload } from "./reopen";
+import { Reopener, hostCanReload, type InspectedAgent } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
 import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
@@ -164,6 +164,8 @@ const REMOVED_WHILE_SIGNING_IN = "That account was removed while you were signin
 const PRUNE_MS = 10 * 60_000;
 /** The most agents one pruning pass looks up by ID, as many as a page of Paseo's list holds; the rest wait for a later pass. */
 const PRUNE_LOOKUPS = 200;
+/** Agents with a record that Paseo's list left out, looked up at a time. */
+const UNLISTED_BATCH = 8;
 /**
  * An agent Paseo has but doesn't list as open (archived, or in a background workspace) isn't looked
  * up again for this long, unless it's listed in between: a host can keep tens of thousands of
@@ -317,6 +319,8 @@ interface AgentInfo {
   /** The model the agent runs, when Paseo says (a limit of one model's own window depends on it). */
   model: string | null;
   codexSpeed: CodexSpeedState;
+  /** Paseo hides it from plugins (it's in a workspace without a project), so only what its command-line tool says is known. */
+  hidden?: true;
 }
 
 /**
@@ -363,6 +367,7 @@ function atWork(agent: AgentInfo): string | null {
   if (agent.waitingOn > 0) return "it's waiting on agents it started or follows";
   return null;
 }
+const HIDDEN_AGENT = "it's in a workspace without a project, where ZeroSub can't check for sub-agents, so archive it yourself";
 const SUBAGENTS_OPEN = "its sub-agents are still open, and Paseo would archive them with it";
 /**
  * Why `account` can't be removed: `held`, the conversations that still keep it, each named, with why
@@ -1227,7 +1232,15 @@ export class Service {
     const staleBindings = Object.entries(state.bindings).filter(([id, binding]) => gone.has(id) && old(binding.at));
     // An archived agent's folder is dropped when it's archived (see `onAgentArchived`).
     for (const id of this.agentMains.keys()) if (gone.has(id)) this.agentMains.delete(id);
-    const staleChains = finished.filter(([, chain]) => {
+    // A tab that isn't listed may still be open, in a workspace Paseo's list leaves out.
+    const ended = new Set<string>();
+    for (const [id, chain] of finished) {
+      const all = await this.allEnded(paseo, Object.keys(chain.members));
+      if (all === undefined) break; // Nobody can say just now: the rest wait for a later pass too.
+      if (all) ended.add(id);
+    }
+    const staleChains = finished.filter(([id, chain]) => {
+      if (!ended.has(id)) return false;
       const tab = sentTo(chain);
       // Asked again: a switch may have started on one of its tabs while Paseo was being asked.
       return over(chain) && (tab === undefined || gone.has(tab));
@@ -1261,8 +1274,8 @@ export class Service {
       .slice(0, PRUNE_LOOKUPS);
     const gone = new Set<string>();
     for (const id of due) {
-      const agent = await findAgent(paseo, id);
-      if (agent === null) {
+      const agent = await this.whereabouts(paseo, id);
+      if (agent === null || agent?.internal) {
         gone.add(id);
         this.lookedUp.delete(id);
         continue;
@@ -1271,6 +1284,47 @@ export class Service {
       if (agent === undefined) break;
     }
     return gone;
+  }
+
+  /** Whether each of these agents is archived or gone; undefined while nobody can say. */
+  private async allEnded(paseo: PaseoApi, agentIds: readonly string[]): Promise<boolean | undefined> {
+    for (const id of agentIds) {
+      const agent = await this.whereabouts(paseo, id);
+      if (agent === undefined) return undefined;
+      if (agent && !agent.archived && !agent.internal) return false;
+    }
+    return true;
+  }
+
+  /**
+   * The agent, one of Paseo's hidden helpers included (`internal`); null once it's certain Paseo has
+   * no such agent; undefined while nobody can say. Paseo 0.22+ answers a plugin "none" for an agent
+   * in a workspace without a project too, so its command-line tool, which sees those, has the last
+   * word. For decisions that can't be taken back: elsewhere an agent that isn't found is left alone.
+   */
+  private async whereabouts(paseo: PaseoApi, agentId: string): Promise<(AgentInfo & { internal?: boolean }) | null | undefined> {
+    let agent: AgentSnapshot | null;
+    try {
+      agent = (await paseo.agents.ref(agentId).refresh())?.agent ?? null;
+    } catch (error) {
+      return saysUnknown(error) ? null : undefined;
+    }
+    if (agent) return { ...toAgentInfo(agent), internal: (agent as { internal?: boolean }).internal === true };
+    const inspected = await this.reopener.inspect(agentId);
+    return inspected && hiddenAgent(inspected);
+  }
+
+  /** Those of these agents that Paseo's list left out and still has. Throws while it can't say about one. */
+  private async unlistedAgents(paseo: PaseoApi, agentIds: readonly string[], listed: readonly AgentInfo[]): Promise<AgentInfo[]> {
+    const known = new Set(listed.map((agent) => agent.id));
+    const ids = [...new Set(agentIds)].filter((id) => !known.has(id));
+    const found: AgentInfo[] = [];
+    for (let start = 0; start < ids.length; start += UNLISTED_BATCH) {
+      const agents = await Promise.all(ids.slice(start, start + UNLISTED_BATCH).map((id) => this.whereabouts(paseo, id)));
+      if (agents.includes(undefined)) throw new Error("ZeroSub couldn't check whether every conversation on that account is over. Try again in a moment.");
+      for (const agent of agents) if (agent && !agent.internal) found.push(agent);
+    }
+    return found;
   }
 
   /**
@@ -1325,14 +1379,9 @@ export class Service {
       .map(([agentId]) => agentId);
     for (const agentId of users) {
       // Not `findAgent`: one of Paseo's hidden helpers that still runs uses the folder too.
-      let info: AgentInfo | null;
-      try {
-        info = await lookUpAgent(paseo, agentId);
-      } catch (error) {
-        // No answer isn't "closed": the agent may be working in there, so the folder waits for a later pass.
-        if (!saysUnknown(error)) return log(`left ${home} alone: couldn't check whether ${agentId} still uses it`, error);
-        info = null;
-      }
+      const info = await this.whereabouts(paseo, agentId);
+      // No answer isn't "closed": the agent may be working in there, so the folder waits for a later pass.
+      if (info === undefined) return console.error(`[ZeroSub] left ${home} alone: couldn't check whether ${agentId} still uses it`);
       if (info && !info.archived && info.status !== "closed") return; // Still in use: a later pass.
     }
     // The registry this pass read may be out of date by now (Paseo took a while to answer, say).
@@ -5487,6 +5536,8 @@ export class Service {
     const { agents } = await listAgents(paseo, true);
     const state = await this.store.read();
     const current = defaultAccount(state, family);
+    const recorded = Object.entries(state.sessions).filter(([id, session]) => session.family === family && !state.bindings[id]).map(([id]) => id);
+    agents.push(...(await this.unlistedAgents(paseo, recorded, agents)));
     const unpinned = agents.filter((agent) => families[agent.provider] === family && !state.bindings[agent.id]);
     if (!current || unpinned.length === 0) return;
     const at = new Date().toISOString();
@@ -5974,12 +6025,10 @@ export class Service {
     // An agent of a provider that couldn't be read would look like nobody's, and its account free to go.
     const families = await this.families.resolve(paseo, { sure: true });
     const agents = listed ?? (await listAgents(paseo, false)).agents;
-    return agents.filter(
-      (agent) =>
-        !agent.archived &&
-        families[agent.provider] === account.family &&
-        agent.hasHistory &&
-        (state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId) === account.id,
+    const on = (agentId: string) => (state.bindings[agentId]?.accountId ?? state.sessions[agentId]?.accountId) === account.id;
+    const recorded = Object.keys({ ...state.bindings, ...state.sessions }).filter(on);
+    return [...agents, ...(await this.unlistedAgents(paseo, recorded, agents))].filter(
+      (agent) => !agent.archived && families[agent.provider] === account.family && agent.hasHistory && on(agent.id),
     );
   }
 
@@ -6014,7 +6063,7 @@ export class Service {
     const archive = async (agentId: string): Promise<void> => {
       remaining.delete(agentId);
       try {
-        const latest = await findAgent(paseo, agentId);
+        const latest = await this.whereabouts(paseo, agentId);
         if (latest === undefined) {
           leftAlone.set(agentId, "Paseo couldn't say what it's doing just now");
           return;
@@ -6024,7 +6073,7 @@ export class Service {
           gone.add(agentId);
           return;
         }
-        const why = atWork(latest);
+        const why = latest.hidden ? HIDDEN_AGENT : atWork(latest);
         if (why) {
           leftAlone.set(agentId, why);
           return;
@@ -6037,7 +6086,7 @@ export class Service {
       }
     };
     for (const agent of remaining.values()) {
-      const why = atWork(agent);
+      const why = agent.hidden ? HIDDEN_AGENT : atWork(agent);
       if (why) {
         leftAlone.set(agent.id, why);
         remaining.delete(agent.id);
@@ -7801,6 +7850,15 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
     named: metadata ? metadata[AGENT_METADATA_KEY] === agent.id : null,
     model: agent.model ?? agent.runtimeInfo?.model ?? null,
     codexSpeed: { metadata, controls, options },
+  };
+}
+
+/** An agent only Paseo's command-line tool sees. What the tool doesn't say is taken as whatever leaves the agent alone. */
+function hiddenAgent({ id, provider, status, archived, title }: InspectedAgent): AgentInfo {
+  return {
+    id, provider, status, archived, title,
+    workspaceId: null, hasHistory: true, continuedFrom: null, parentId: null, asking: false, lastMessageAt: 0, updatedAt: 0,
+    backgroundWork: 0, waitingOn: 0, modeId: null, named: null, model: null, codexSpeed: {}, hidden: true,
   };
 }
 

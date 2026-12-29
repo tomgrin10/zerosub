@@ -155,6 +155,7 @@ async function setUp(state: Partial<StoredState>, agents: Agent[], options: Opti
     }) as unknown as FamilyAdapter;
   const reopener = {
     locate: async () => "/usr/local/bin/paseo",
+    inspect: async () => null,
     reopen: async (agentId: string) => {
       reopened.push(agentId);
       if (!options.abandonReload) {

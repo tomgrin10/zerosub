@@ -779,6 +779,64 @@ describe("Codex account continuations", () => {
     }
   });
 
+  /** The task has moved to a second tab, which `failures` lookups of then fail. */
+  async function movedOn(failures: number) {
+    const t = await setup();
+    const service = t.service();
+    await service.setAgentAccount(t.paseo, "root", "b");
+    const b = t.created[0]!.agentId!;
+    const down = { left: failures };
+    const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+    vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => {
+      const handle = ref(id);
+      if (id !== b) return handle;
+      return { ...handle, refresh: async () => {
+        if (down.left > 0) { down.left -= 1; throw new Error("No response to fetch_agent_request after 60000ms"); }
+        return handle.refresh();
+      } } as ReturnType<typeof ref>;
+    });
+    const windowLimit = () => ({ kind: "window" as const, resetsAt: new Date(Date.now() + 60_000).toISOString(), message: "limit" });
+    vi.spyOn((service as unknown as { adapters: { codex: FamilyAdapter } }).adapters.codex, "detectLimit").mockImplementation(windowLimit);
+    const ended = (turnId: string) =>
+      service.onTurnEnded({ agent: t.agents.get("root"), turnId, outcome: { kind: "failed" }, timeline: [] } as never, { paseo: t.paseo } as never);
+    /** A reset refilled the account moments ago. */
+    const justReset = () => vi.spyOn(service as unknown as { recentlyRedeemed(id: string): boolean }, "recentlyRedeemed").mockReturnValue(true);
+    const stayed = () => t.notes.filter(({ agentId, row }) => agentId === "root" && row.outcome === "stayed").map(({ row }) => row.detail);
+    return { t, b, service, down, ended, justReset, stayed };
+  }
+
+  it("doesn't resume a tab after a reset while Paseo can't say where its task continues", async () => {
+    const { t, ended, justReset, stayed } = await movedOn(Infinity);
+    justReset();
+    await ended("limit-turn");
+    expect(t.send).toHaveBeenCalledTimes(1); // The hand-off's own prompt.
+    expect(stayed()).toEqual([expect.stringContaining("couldn't tell whether this task already continues in another tab")]);
+  });
+
+  it("doesn't spend a reset or start another copy while Paseo can't say where its task continues", async () => {
+    const { t, service, ended, stayed } = await movedOn(Infinity);
+    service.setPreferences(preferences.schema.parse({ autoRedeem: true, forkOtherProvider: true }));
+    await t.store.update((draft) => {
+      for (const account of draft.accounts) if (account.id !== "a") account.disabled = true;
+    });
+    const redeem = vi.spyOn(service as unknown as { redeemOn(): Promise<unknown> }, "redeemOn");
+    const fork = vi.spyOn(service as unknown as { forkToOtherProvider(): Promise<unknown> }, "forkToOtherProvider");
+    await ended("limit-turn");
+    expect(redeem).not.toHaveBeenCalled();
+    expect(fork).not.toHaveBeenCalled();
+    expect((await t.store.read()).accounts[0]!.limitedUntil).not.toBeNull();
+    expect(t.created).toHaveLength(1);
+    expect(stayed()).toEqual([expect.stringContaining("couldn't tell whether this task already continues in another tab")]);
+  });
+
+  it("asks again when that lookup fails once", async () => {
+    const { t, b, ended, justReset, stayed } = await movedOn(1);
+    justReset();
+    await ended("limit-turn");
+    expect(t.send).toHaveBeenCalledTimes(1);
+    expect(stayed()).toEqual([expect.stringContaining(`continues in “${t.agents.get(b)!.title}”`)]);
+  });
+
   it("resumes a tab after a reset once the tab its task moved to is archived", async () => {
     const t = await setup();
     const service = t.service();

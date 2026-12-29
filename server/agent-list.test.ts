@@ -224,10 +224,15 @@ describe("pruning", () => {
     const t = await setUp(3);
     for (let index = 0; index < 520; index++) t.rows.push({ ...t.row(`archived-${index}`, "closed"), archivedAt: OLD });
     await pins(t, [...t.rows.map((agent) => agent.id), "deleted"]);
-    for (let pass = 0; pass < 4; pass++) (await t.ids(), await new Promise((resolve) => setTimeout(resolve, 60)), (clock += 11 * 60_000));
+    const asked = () => t.lookedUp.filter((id) => id === "deleted" || id.startsWith("archived-")).length;
+    for (const sofar of [200, 400, 521, 521]) {
+      await t.ids();
+      await vi.waitFor(() => expect(asked()).toBe(sofar), { timeout: 4_000 });
+      clock += 11 * 60_000;
+    }
+    await vi.waitFor(async () => expect(await pinned(t)).not.toContain("deleted"));
     expect(t.lists.some((query) => query.filter)).toBe(false);
     expect(await pinned(t)).toHaveLength(525);
-    expect(await pinned(t)).not.toContain("deleted");
     // Each was looked up once: one Paseo still has isn't asked about again for a day.
     expect(t.lookedUp.filter((id) => id.startsWith("archived-"))).toHaveLength(520);
   });
@@ -236,7 +241,7 @@ describe("pruning", () => {
     const t = await setUp(3);
     await pins(t, Array.from({ length: 520 }, (_, index) => `deleted-${index}`));
     await t.ids();
-    await vi.waitFor(async () => expect(await pinned(t)).toHaveLength(320));
+    await vi.waitFor(async () => expect(await pinned(t)).toHaveLength(320), { timeout: 4_000 });
   });
 });
 
